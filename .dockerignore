@@ -1,0 +1,8 @@
+.git
+.gitignore
+var/
+**/__pycache__/
+*.pyc
+tests/tmp/
+*.log
+.DS_Store

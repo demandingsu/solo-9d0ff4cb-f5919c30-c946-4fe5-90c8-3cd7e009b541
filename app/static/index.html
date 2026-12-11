@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>录音档案 · 试听拆分与逐字节还原</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%231f4e5f'/%3E%3Cpath d='M9 12v8M13 9v14M17 12v8M21 10v12M25 13v6' stroke='%23f4ead5' stroke-width='2' stroke-linecap='round'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 32 32" width="34" height="34"><rect width="32" height="32" rx="7" fill="#1f4e5f"/><path d="M9 12v8M13 9v14M17 12v8M21 10v12M25 13v6" stroke="#f4ead5" stroke-width="2.2" stroke-linecap="round"/></svg>
+        </span>
+        <div>
+          <h1>录音档案 · 试听拆分与还原</h1>
+          <p class="subtitle">长录音送审听，场记与设备备注留在馆内 —— 两份文件传回即可逐字节还原原档</p>
+        </div>
+      </div>
+      <div class="header-badge">16 位 PCM · RIFF/WAVE · 流式处理</div>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <!-- 流程说明 -->
+    <section class="flow" aria-label="工作流程">
+      <div class="flow-step">
+        <span class="flow-num">1</span>
+        <div><strong>提交原档</strong><p>含 <code>fmt </code> 与 <code>data</code> 各一块的 WAV，可夹带 LIST/INFO 场记、设备备注等块</p></div>
+      </div>
+      <div class="flow-arrow" aria-hidden="true">→</div>
+      <div class="flow-step">
+        <span class="flow-num">2</span>
+        <div><strong>分别下载</strong><p>试听 WAV 只含 fmt+data；留档文件不含采样数据，完整保留场记与设备备注</p></div>
+      </div>
+      <div class="flow-arrow" aria-hidden="true">→</div>
+      <div class="flow-step">
+        <span class="flow-num">3</span>
+        <div><strong>两份传回</strong><p>试听 WAV + 留档文件一起上传，校验通过后逐字节还原原档</p></div>
+      </div>
+    </section>
+
+    <!-- 选项卡 -->
+    <nav class="tabs" role="tablist" aria-label="操作选择">
+      <button class="tab-btn active" id="tab-split" role="tab" aria-selected="true" aria-controls="panel-split" data-tab="split">① 拆分归档（生成两份文件）</button>
+      <button class="tab-btn" id="tab-restore" role="tab" aria-selected="false" aria-controls="panel-restore" data-tab="restore">② 还原原档（传回两份文件）</button>
+      <button class="tab-btn" id="tab-samples" role="tab" aria-selected="false" aria-controls="panel-samples" data-tab="samples">样例与错误说明</button>
+    </nav>
+
+    <!-- 拆分面板 -->
+    <section class="panel active" id="panel-split" role="tabpanel" aria-labelledby="tab-split">
+      <form id="splitForm" class="card">
+        <h2>拆分录音</h2>
+        <p class="muted">接收 <code>fmt </code> 与 <code>data</code> 各一块的 16 位 PCM RIFF/WAVE。其它块（场记 LIST/INFO、设备备注等）不会进入试听件，而是原样收入留档文件。</p>
+
+        <label class="dropzone" id="splitDrop" for="wavInput">
+          <input type="file" id="wavInput" name="wav" accept=".wav,.wave,audio/wav" hidden />
+          <span class="dropzone-icon" aria-hidden="true">🎙️</span>
+          <span class="dropzone-title">点击选择或把 WAV 拖到这里</span>
+          <span class="dropzone-hint" id="wavFileHint">未选择文件 · 单个文件最大 512 MiB（128 MiB 采样可流式处理）</span>
+        </label>
+
+        <div class="actions">
+          <button type="submit" class="btn btn-primary" id="splitSubmit">开始拆分并生成下载</button>
+          <button type="button" class="btn btn-ghost" id="splitReset">重置</button>
+        </div>
+
+        <div class="status" id="splitStatus" role="status" aria-live="polite" hidden></div>
+
+        <div class="result" id="splitResult" hidden>
+          <h3>拆分完成，请分别下载</h3>
+          <div class="meta-grid" id="splitMeta"></div>
+
+          <div class="download-grid">
+            <a class="download-card" id="previewLink" href="#" download>
+              <div class="dl-icon dl-preview" aria-hidden="true">▶</div>
+              <div class="dl-body">
+                <div class="dl-title">试听 WAV（只含 fmt + data）</div>
+                <div class="dl-name" id="previewName"></div>
+                <div class="dl-meta" id="previewMeta"></div>
+                <div class="dl-sha" id="previewSha"></div>
+              </div>
+              <span class="dl-btn">下载</span>
+            </a>
+            <a class="download-card" id="archiveLink" href="#" download>
+              <div class="dl-icon dl-archive" aria-hidden="true">🗄️</div>
+              <div class="dl-body">
+                <div class="dl-title">场记留档文件（不含采样数据）</div>
+                <div class="dl-name" id="archiveName"></div>
+                <div class="dl-meta" id="archiveMeta"></div>
+                <div class="dl-sha" id="archiveSha"></div>
+              </div>
+              <span class="dl-btn">下载</span>
+            </a>
+          </div>
+          <p class="tip">提示：请把这两份文件一起保存。还原时必须同时传回，且试听件必须与留档来自同一次拆分。</p>
+        </div>
+      </form>
+    </section>
+
+    <!-- 还原面板 -->
+    <section class="panel" id="panel-restore" role="tabpanel" aria-labelledby="tab-restore" hidden>
+      <form id="restoreForm" class="card">
+        <h2>还原原档</h2>
+        <p class="muted">传回拆分得到的两份文件：<strong>试听 WAV</strong> 与 <strong>场记留档（.rarc）</strong>。服务会校验魔数、块边界、留档摘要以及采样内容摘要；全部通过后重组出与原档<strong>逐字节相同</strong>的 WAV 并自动下载。</p>
+
+        <div class="pair-inputs">
+          <label class="dropzone compact" for="previewInput">
+            <input type="file" id="previewInput" name="preview" accept=".wav,.wave,audio/wav" hidden />
+            <span class="dropzone-icon" aria-hidden="true">🎧</span>
+            <span class="dropzone-title">试听 WAV</span>
+            <span class="dropzone-hint" id="previewHint">仅含 fmt + data 的那份</span>
+          </label>
+          <div class="pair-plus" aria-hidden="true">＋</div>
+          <label class="dropzone compact" for="archiveInput">
+            <input type="file" id="archiveInput" name="archive" accept=".rarc,.arc,application/octet-stream" hidden />
+            <span class="dropzone-icon" aria-hidden="true">🗄️</span>
+            <span class="dropzone-title">场记留档文件</span>
+            <span class="dropzone-hint" id="archiveHint">.rarc（RARC1 容器，无采样）</span>
+          </label>
+        </div>
+
+        <div class="actions">
+          <button type="submit" class="btn btn-primary" id="restoreSubmit">校验配对并还原</button>
+          <button type="button" class="btn btn-ghost" id="restoreReset">重置</button>
+        </div>
+
+        <div class="status" id="restoreStatus" role="status" aria-live="polite" hidden></div>
+
+        <div class="result" id="restoreResult" hidden>
+          <h3>校验通过，原档已还原</h3>
+          <div class="meta-grid" id="restoreMeta"></div>
+          <a class="btn btn-primary btn-block" id="restoreDownloadAgain" href="#">再次下载还原 WAV</a>
+          <p class="tip" id="restoreAutoTip">还原 WAV 已开始下载；若浏览器未弹出下载，点上方按钮即可。</p>
+        </div>
+      </form>
+    </section>
+
+    <!-- 样例与说明面板 -->
+    <section class="panel" id="panel-samples" role="tabpanel" aria-labelledby="tab-samples" hidden>
+      <div class="card">
+        <h2>附带样例（含场记）</h2>
+        <p class="muted">仓库 <code>samples/</code> 内附有带场记与设备备注的完好样例、截断样例，以及一套可直接用于还原演练的拆分成品。</p>
+        <div class="sample-grid">
+          <div class="sample-card">
+            <div class="sample-head"><span class="sample-tag tag-ok">完好</span><strong>field-notes-ok.wav</strong></div>
+            <p>44.1 kHz / 16 bit / 单声道，含 <code>LIST/INFO</code> 场记块与自定义 <code>EQPT</code> 设备备注块，块顺序为 LIST → fmt → EQPT → data。</p>
+            <div class="sample-actions">
+              <a class="btn btn-small" href="/samples/field-notes-ok.wav" download>下载样例 WAV</a>
+              <button type="button" class="btn btn-small btn-ghost" data-load-sample="/samples/field-notes-ok.wav" data-target="wavInput" data-switch="split">载入到拆分</button>
+            </div>
+          </div>
+          <div class="sample-card">
+            <div class="sample-head"><span class="sample-tag tag-bad">截断</span><strong>field-notes-truncated.wav</strong></div>
+            <p>由完好样例截断得到，RIFF 声明长度远超实际文件。提交拆分时会得到“块越界/文件截断”的中文原因，且当次没有成品可下载。</p>
+            <div class="sample-actions">
+              <a class="btn btn-small" href="/samples/field-notes-truncated.wav" download>下载截断样例</a>
+              <button type="button" class="btn btn-small btn-ghost" data-load-sample="/samples/field-notes-truncated.wav" data-target="wavInput" data-switch="split">载入到拆分</button>
+            </div>
+          </div>
+          <div class="sample-card">
+            <div class="sample-head"><span class="sample-tag tag-pair">还原演练</span><strong>field-notes-ok.preview.wav + .archive.rarc</strong></div>
+            <p>用完好样例经本服务同一格式拆分出的一对成品：把它们分别选入“还原原档”的两个输入，可验证逐字节还原。</p>
+            <div class="sample-actions">
+              <a class="btn btn-small" href="/samples/field-notes-ok.preview.wav" download>下载试听件</a>
+              <a class="btn btn-small" href="/samples/field-notes-ok.archive.rarc" download>下载留档件</a>
+              <button type="button" class="btn btn-small btn-ghost" id="loadPairBtn">一键载入还原</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>出错时网页会说明什么</h2>
+        <table class="error-table">
+          <thead><tr><th>情形</th><th>页面提示（错误码）</th><th>是否有成品下载</th></tr></thead>
+          <tbody>
+            <tr><td>上传的不是 RIFF/WAVE（魔数错误）</td><td>“魔数错误：文件开头不是 RIFF / 缺少 WAVE 标识”（<code>NOT_RIFF_MAGIC</code> 等）</td><td>无</td></tr>
+            <tr><td>块声明长度超出 RIFF 或文件末尾</td><td>“块越界：第 N 个块 … 超出 RIFF 范围 … 文件已截断或长度字段损坏”（<code>CHUNK_OUT_OF_BOUNDS</code>）</td><td>无</td></tr>
+            <tr><td>留档文件不是 RARC1 / 头部缺失</td><td>“留档文件魔数错误 / 头部不完整”（<code>ARCHIVE_BAD_MAGIC</code> 等）</td><td>无</td></tr>
+            <tr><td>留档被截断、改动或摘要不符</td><td>“留档文件损坏：记录区 SHA-256 校验不通过 …”（<code>ARCHIVE_RECORD_HASH</code> 等）</td><td>无</td></tr>
+            <tr><td>换成内容不同的试听件（采样等长）</td><td>“试听件与留档不匹配：data 采样块摘要不一致；长度相同但内容不同”（<code>PREVIEW_DATA_MISMATCH</code>）</td><td>无</td></tr>
+            <tr><td>两份文件长度/结构不配套</td><td>明确指出 fmt/data 长度或结构不一致（<code>PREVIEW_DATA_SIZE_MISMATCH</code> 等）</td><td>无</td></tr>
+          </tbody>
+        </table>
+        <p class="tip">所有错误均返回 HTTP 4xx 与 JSON 原因；网页只展示原因，不生成、不提供任何下载成品。</p>
+      </div>
+
+      <div class="card">
+        <h2>留档容器格式（RARC1）简介</h2>
+        <ul class="doc-list">
+          <li>8 字节魔数 <code>RARCARC1</code> + 312 字节小端固定头，记录原档文件大小、RIFF 长度、fmt 参数与四个 SHA-256（fmt 原始块、data 原始块、整档、记录区）。</li>
+          <li>记录按原档块顺序排列：<code>fmt</code>/<code>data</code> 为引用记录（不含字节）；LIST/INFO/EQUIP 等其它块以“块头+载荷+填充”整条原样保存；RIFF 外尾部字节也保存。</li>
+          <li>还原时从试听 WAV 取 fmt/data 原始块、从留档取其余块，按序重组并校验整档 SHA-256，因此可逐字节还原原档。</li>
+          <li>服务端纯 Python 标准库、按 256 KiB 块流式处理；Docker Compose 一键启动，数据落在容器 <code>/data</code>（可选卷）。</li>
+        </ul>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap">
+      <span>录音档案审听流转系统 · 试听件外发，场记与设备备注馆内留存</span>
+      <span class="footer-meta">Docker Compose · Python 标准库 · RARC1</span>
+    </div>
+  </footer>
+
+  <script src="/app.js"></script>
+</body>
+</html>

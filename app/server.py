@@ -33,7 +33,6 @@ import re
 import sys
 import tempfile
 import traceback
-from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -711,6 +710,10 @@ class ArchiveHandler(BaseHTTPRequestHandler):
             return
         parts = parse_multipart(self, TMP_DIR)
         _dbg("split handler: parsed parts=", [(p.get("name"), p.get("size")) for p in parts])
+        registry = wavcore.TempRegistry()
+        for p in parts:
+            if p.get("path"):
+                registry.add(p["path"])
         try:
             part = pick_split_part(parts)
             if part is None:
@@ -720,11 +723,18 @@ class ArchiveHandler(BaseHTTPRequestHandler):
                 )
             _dbg("split handler: core start path=", part.get("path"), "size=", part.get("size"))
             meta = wavcore.split_wav(
-                part["path"], part.get("filename") or "recording.wav", JOBS_DIR
+                part["path"],
+                part.get("filename") or "recording.wav",
+                JOBS_DIR,
+                tmp_dir=TMP_DIR,
+                registry=registry,
             )
             _dbg("split handler: core done job=", meta["job_id"])
             self._send_json(200, {"ok": True, "job": meta})
             _dbg("split handler: response returned")
+        except Exception:
+            registry.cleanup()
+            raise
         finally:
             self._cleanup_parts(parts)
 
@@ -732,6 +742,10 @@ class ArchiveHandler(BaseHTTPRequestHandler):
         if not self._check_content_length():
             return
         parts = parse_multipart(self, TMP_DIR)
+        registry = wavcore.TempRegistry()
+        for p in parts:
+            if p.get("path"):
+                registry.add(p["path"])
         out_path: str | None = None
         try:
             preview, archive = pick_restore_parts(parts)
@@ -746,7 +760,12 @@ class ArchiveHandler(BaseHTTPRequestHandler):
                     "缺少留档文件：请同时选择拆分下载的“场记留档（.rarc，不含采样数据）”。",
                 )
             out_path, stem, info = wavcore.restore_files(
-                preview["path"], archive["path"], TMP_DIR
+                preview["path"],
+                archive["path"],
+                TMP_DIR,
+                work_dir=TMP_DIR,
+                registry=registry,
+                consume_preview=True,
             )
             download_name = f"{stem}-还原.wav"
             self._send_file(
@@ -759,12 +778,16 @@ class ArchiveHandler(BaseHTTPRequestHandler):
                     "Access-Control-Expose-Headers": "X-Restore-Size, X-Restore-Sha256",
                 },
             )
+        except Exception:
+            registry.cleanup()
+            raise
         finally:
             if out_path:
                 try:
                     os.unlink(out_path)
                 except OSError:
                     pass
+            registry.cleanup()
             self._cleanup_parts(parts)
 
 

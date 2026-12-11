@@ -64,7 +64,12 @@ def build_ok_wav() -> bytes:
         pcm = int(max(-1.0, min(1.0, value)) * 32767)
         samples += struct.pack("<h", pcm)
 
-    data_payload = bytes(samples)
+    return build_wav_from_parts(bytes(samples))
+
+
+def build_wav_from_parts(data_payload: bytes) -> bytes:
+    """用给定采样载荷构造 LIST → fmt → EQPT → data 的完好 WAV。"""
+    sample_rate = 44100
 
     # 场记：LIST/INFO 子块（UTF-8 文本，模拟馆内场记单）。
     info_payload = b"INFO"
@@ -106,6 +111,38 @@ def build_ok_wav() -> bytes:
     return riff
 
 
+def split_chunks(raw: bytes) -> list[bytes]:
+    """把一个结构规整的 WAV 拆成 [RIFF 头, 各块原始字节...]。"""
+    assert raw[:4] == b"RIFF" and raw[8:12] == b"WAVE"
+    out: list[bytes] = []
+    off = 12
+    end = 8 + struct.unpack_from("<I", raw, 4)[0]
+    while off < end:
+        size = struct.unpack_from("<I", raw, off + 4)[0]
+        raw_len = 8 + size + (size & 1)
+        out.append(raw[off : off + raw_len])
+        off += raw_len
+    return out
+
+
+def data_first_wav(ok_bytes: bytes) -> bytes:
+    """把完好样例改排为 “LIST → data → EQPT → fmt”（data 在 fmt 之前）。"""
+    chunks = split_chunks(ok_bytes)
+    by_id = {c[:4]: c for c in chunks}
+    body = by_id[b"LIST"] + by_id[b"data"] + by_id[b"EQPT"] + by_id[b"fmt "]
+    return b"RIFF" + struct.pack("<I", 4 + len(body)) + b"WAVE" + body
+
+
+def corrupt_header_sha(archive_bytes: bytes) -> bytes:
+    """仅改坏 RARC1 头部的“整档 SHA-256”，记录区保持完全一致。"""
+    offset = struct.calcsize(
+        "<8sHHIQ" "III" "HH" "II" "HH" + "32s32s"
+    )
+    buf = bytearray(archive_bytes)
+    buf[offset] ^= 0xFF  # sha_original 首字节
+    return bytes(buf)
+
+
 def main() -> int:
     SAMPLES.mkdir(parents=True, exist_ok=True)
 
@@ -124,7 +161,9 @@ def main() -> int:
     archive_dst = SAMPLES / "field-notes-ok.archive.rarc"
 
     with tempfile.TemporaryDirectory(prefix="sample-build-") as tmp:
-        meta = wavcore.split_wav(ok_path, ok_path.name, Path(tmp))
+        meta = wavcore.split_wav(
+            ok_path, ok_path.name, Path(tmp), tmp_dir=Path(tmp), consume_source=False
+        )
         job_dir = Path(tmp) / meta["job_id"]
         preview_src = job_dir / "preview.wav"
         archive_src = job_dir / "archive.rarc"
@@ -142,6 +181,57 @@ def main() -> int:
 
     print(f"[samples] 试听件: {preview_dst} ({preview_dst.stat().st_size} 字节)")
     print(f"[samples] 留档件: {archive_dst} ({archive_dst.stat().st_size} 字节)")
+
+    # 演练对 A：data 在前（LIST → data → EQPT → fmt）的完好 WAV。
+    data_first = data_first_wav(ok_bytes)
+    data_first_path = SAMPLES / "field-notes-data-first.wav"
+    data_first_path.write_bytes(data_first)
+    with tempfile.TemporaryDirectory(prefix="sample-build-df-") as tmp:
+        meta = wavcore.split_wav(
+            data_first_path,
+            data_first_path.name,
+            Path(tmp),
+            tmp_dir=Path(tmp),
+            consume_source=False,
+        )
+        job_dir = Path(tmp) / meta["job_id"]
+        df_preview = SAMPLES / "field-notes-data-first.preview.wav"
+        df_archive = SAMPLES / "field-notes-data-first.archive.rarc"
+        df_preview.write_bytes((job_dir / "preview.wav").read_bytes())
+        df_archive.write_bytes((job_dir / "archive.rarc").read_bytes())
+        # 试听件必须仍是 fmt 在前、data 在后。
+        ids = [c.cid for c in wavcore.analyze_wav(df_preview).chunks]
+        assert ids == [wavcore.FMT_ID, wavcore.DATA_ID], ids
+        with tempfile.TemporaryDirectory(prefix="sample-restore-df-") as rtmp:
+            out_path, _, _ = wavcore.restore_files(
+                df_preview, df_archive, Path(rtmp), work_dir=Path(rtmp)
+            )
+            assert Path(out_path).read_bytes() == data_first, "data 在前样例还原不一致！"
+            Path(out_path).unlink()
+    print(
+        f"[samples] data 在前演练对: {df_preview.name} + {df_archive.name}"
+        f"（原档 {len(data_first)} 字节）"
+    )
+
+    # 演练对 B：仅头部“整档 SHA-256”失配的留档（记录区完好），应报 RESTORE_INTEGRITY。
+    bad_archive_path = SAMPLES / "field-notes-bad-header.archive.rarc"
+    bad_archive_path.write_bytes(corrupt_header_sha(archive_dst.read_bytes()))
+    with tempfile.TemporaryDirectory(prefix="sample-check-bad-") as rtmp:
+        try:
+            out_path, _, _ = wavcore.restore_files(
+                preview_dst, bad_archive_path, Path(rtmp), work_dir=Path(rtmp)
+            )
+        except wavcore.WavError as exc:
+            assert exc.code == "RESTORE_INTEGRITY", exc.code
+            assert not list(Path(rtmp).glob("restored-*"))
+        else:  # pragma: no cover
+            Path(out_path).unlink()
+            raise AssertionError("头部摘要失配的留档不应还原成功！")
+    print(
+        f"[samples] 头部摘要失配演练留档: {bad_archive_path.name}"
+        f"（{bad_archive_path.stat().st_size} 字节）"
+    )
+
     print("[samples] 全部样例生成完毕。")
     return 0
 

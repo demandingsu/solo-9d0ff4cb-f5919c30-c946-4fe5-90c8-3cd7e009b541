@@ -7,9 +7,11 @@
 块越界、留档损坏都会给出中文原因，且当次没有任何成品可下载。
 
 - 纯 Python 标准库实现，**零第三方依赖**；原生 HTML/CSS/JS 中文界面。
-- 全流式分块处理（256 KiB 块），上传与产物均落盘：实测 128 MiB 采样单次
-  拆分/还原，服务进程峰值 RSS 较空闲仅增加约 **0.7 / 1.2 MiB**（限额 32 MiB）。
-- 提供完好与截断的场记样例，以及一套可直接演练还原的拆分成品。
+- 全流式分块处理（256 KiB 块），且拆分/还原都**只保留一份采样落盘**：
+  上传件会被就地改写成试听件（拆分），或就地扩展重组为还原成品（还原）。
+  实测 128 MiB 采样单次拆分/还原，数据目录新增落盘峰值约 **128 MiB**
+  （限额 140 MiB），服务进程峰值 RSS 较空闲仅增加约 **0.7 MiB**（限额 32 MiB）。
+- 提供完好、截断、data 在 fmt 之前的场记样例，以及多套可直接演练的配对成品。
 - 支持 Docker Compose 一键启动。
 
 ## 工作流
@@ -133,22 +135,30 @@ sha256sum restored.wav samples/field-notes-ok.wav   # 应完全一致
 | `PREVIEW_STRUCTURE` / `PREVIEW_FMT_MISMATCH` | 试听 WAV 结构或 fmt 块不配套 |
 | `PREVIEW_DATA_SIZE_MISMATCH` | 试听 data 长度与留档记录不同 |
 | `PREVIEW_DATA_MISMATCH` | **data 摘要不一致：等长但采样内容不同（换了试听件）** |
-| `RESTORE_INTEGRITY` | 重组结果整档摘要不符（防御性，正常不会出现） |
+| `RESTORE_INTEGRITY` | 留档头部的长度/大小或整档 SHA-256 与重组结果不符（含仅头部被改坏的情况） |
 | `UPLOAD_FIELD_MISSING` / `PREVIEW_MISSING` / `ARCHIVE_MISSING` | 缺少上传文件或其中一份 |
 | `MULTIPART_ERROR` / `FILE_TOO_LARGE` | 请求体格式错误或超过大小上限（默认 512 MiB，`MAX_UPLOAD_BYTES` 可调） |
 
-## 内存与流式设计
+## 内存、落盘与临时文件设计
 
 - multipart 解析器按 64 KiB 滚动扫描边界，文件分段落盘到 `var/tmp`，不在内存累积；
   对 `BufferedReader` 使用 `read1()` 语义，避免 `read(n)` 为凑满 n 而在
   keep-alive 尾部阻塞。
 - WAV 解析与复制一律 256 KiB 小块；SHA-256 增量更新；下载用分块写并处理短写。
-- 拆分产物写 `var/jobs/<job_id>/`，还原结果写 `var/tmp/restored-*.wav`，
-  发送后立即删除；上传分段请求结束即清理。
-- 自测 `tests/selftest.py` 会构造含 **恰好 128 MiB data** 的 WAV，
-  用 `/proc/<pid>/status` 以 10 ms 粒度采样服务进程 RSS：
-  实测空闲 ≈ 23.4 MiB，拆分峰值 +0.7 MiB、还原峰值 +1.2 MiB（阈值 32 MiB），
-  且还原文件 SHA-256 与原档一致。
+- **拆分**：先由上传件（`var/tmp`）生成仅含非采样块的留档，再用区间重排把
+  上传件**原地**改写成“仅 fmt + data”的试听 WAV（fmt 在前、data 在后），
+  最后移入 `var/jobs/<job_id>/`。全程不复制采样，峰值只有上传件这一份。
+- **还原**：校验全部通过后，把试听件复制为工作副本并扩展到原档大小，
+  再在副本内部按留档记录顺序重排/覆盖各块（`var/tmp/restore-*`），
+  整档 SHA-256 校验通过后原子替换为成品，发送后立即删除。
+  不复用上传件本身，避免把坏输入写成成品。
+- 工作文件与成品都先写临时名、校验通过后 `os.replace` 原子落位；
+  任何报错都会清理当次新增的全部文件（`TempRegistry`），不留残缺下载。
+- 自测 `tests/selftest.py` 构造含 **恰好 128 MiB data** 的 WAV，
+  以 10 ms 粒度采样 `/proc/<pid>/status` 的 RSS，并按 `st_blocks` 采样
+  数据目录的实际分配量（能识别稀疏文件的真实占用）：
+  实测空闲 RSS ≈ 23.4 MiB，拆分/还原峰值各 +0.7 MiB（阈值 32 MiB）；
+  新增落盘峰值各约 128 MiB（阈值 140 MiB），且还原文件 SHA-256 与原档一致。
 
 ## 附带样例（`samples/`）
 
@@ -158,6 +168,9 @@ sha256sum restored.wav samples/field-notes-ok.wav   # 应完全一致
 | `field-notes-truncated.wav` | 截断：仅保留前 320 字节，RIFF 长度仍为原值，提交拆分即报块越界/截断 |
 | `field-notes-ok.preview.wav` | 上述完好样例的拆分试听件（仅 fmt+data） |
 | `field-notes-ok.archive.rarc` | 对应的 RARC1 留档（1004 字节，无采样），与试听件配对可还原 |
+| `field-notes-data-first.wav` | 完好但 `data` 在 `fmt` 之前的原档（`LIST → data → EQPT → fmt`） |
+| `field-notes-data-first.preview.wav` / `.archive.rarc` | 上述原档的配对成品；试听件仍为 fmt 在前 |
+| `field-notes-bad-header.archive.rarc` | 仅头部“整档 SHA-256”失配、记录区完好的留档，用于演练 `RESTORE_INTEGRITY` |
 | `make_samples.py` | 重新生成全部样例并自检往返：`python3 -I samples/make_samples.py` |
 
 ## 自测
@@ -168,8 +181,12 @@ python3 -I tests/selftest.py
 BASE_URL=http://127.0.0.1:8080 python3 -I tests/selftest.py --no-server
 ```
 
-自测覆盖：首页与静态资源、样例拆分/下载/块内容、逐字节还原、8 类错误码与中文原因、
-错误时无成品、128 MiB 拆分/还原的正确性与 RSS 增量。需要 `curl`。
+> 自测会在 `tests/tmp/` 下生成 128 MiB 夹具与任务产物，跑完可手动删除该目录。
+
+自测覆盖：首页与静态资源、样例拆分/下载/块内容、逐字节还原、
+data 在前原档的拆分/还原、仅头部摘要失配的留档、各类错误码与中文原因、
+错误时无成品、还原后无临时残留，以及 128 MiB 拆分/还原的正确性、
+RSS 增量与数据目录新增落盘峰值。需要 `curl`。
 
 ## 配置（环境变量）
 

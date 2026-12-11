@@ -21,6 +21,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -30,9 +31,10 @@ import struct
 import tempfile
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Optional
+from typing import BinaryIO, Iterator, Optional
 
 # ---------------------------------------------------------------- 常量
 
@@ -90,6 +92,37 @@ class WavError(Exception):
         self.code = code
         self.message = message
         self.status = status
+
+
+# ---------------------------------------------------------------- 临时文件登记
+
+class TempRegistry:
+    """记录“当次处理新增”的文件，失败时一次性清理。
+
+    成功时用 :meth:`forget` 移出登记（成品由调用方发送并负责删除），
+    失败时 :meth:`cleanup` 删除全部登记项——保证报错当次不留残缺文件。
+    """
+
+    def __init__(self) -> None:
+        self._paths: list[str] = []
+
+    def add(self, path: str | os.PathLike) -> None:
+        p = os.fspath(path)
+        if p not in self._paths:
+            self._paths.append(p)
+
+    def forget(self, path: str | os.PathLike) -> None:
+        p = os.fspath(path)
+        if p in self._paths:
+            self._paths.remove(p)
+
+    def cleanup(self) -> None:
+        for p in list(self._paths):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+        self._paths.clear()
 
 
 # ---------------------------------------------------------------- 小工具
@@ -150,6 +183,194 @@ def _copy_through(
 def _drain(fp: BinaryIO, length: int, hasher: "hashlib._Hash") -> None:
     """跳过（并哈希）length 字节。"""
     _copy_through(fp, None, length, hasher)
+
+
+# ---------------------------------------------------------------- 原地重排（低峰值落盘）
+
+def _ensure_range_allocated(fh: BinaryIO, offset: int, length: int) -> None:
+    """在扩展/搬移前为区间预留磁盘块，避免后续重写造成重复分配与峰值翻倍。
+
+    优先 ``posix_fallocate`` 预分配（文件系统支持时不会写入零数据块）；
+    不支持则退回 ``ftruncate`` 扩展（稀疏文件，后续写入只占一次空间）。
+    """
+    if length <= 0:
+        return
+    end = offset + length
+    try:
+        os.posix_fallocate(fh.fileno(), offset, length)
+        return
+    except (AttributeError, OSError):
+        pass
+    cur = fh.seek(0, os.SEEK_END)
+    if cur < end:
+        fh.truncate(end)
+
+
+def _copy_range(
+    src: BinaryIO, dst: BinaryIO, offset: int, length: int,
+    hasher: Optional["hashlib._Hash"] = None,
+) -> None:
+    """从 src 的 offset 起复制 length 字节到 dst（同一文件时由调用方保证方向安全）。"""
+    src.seek(offset)
+    remaining = length
+    while remaining > 0:
+        buf = src.read(min(BLOCK, remaining))
+        if not buf:
+            raise WavError(
+                "CHUNK_OUT_OF_BOUNDS",
+                "块越界：重排时读取块内容遇到文件结束，文件已截断。",
+            )
+        dst.write(buf)
+        if hasher is not None:
+            hasher.update(buf)
+        remaining -= len(buf)
+
+
+@contextmanager
+def staged_temp_file(
+    dest_path: str | os.PathLike,
+    out_dir: str | os.PathLike,
+    registry: Optional[TempRegistry],
+) -> Iterator[tuple[BinaryIO, str]]:
+    """在 ``out_dir`` 建临时文件，退出时原子替换到 ``dest_path``。
+
+    临时文件建在**目标所在目录**（同一文件系统，rename 保持原子），用
+    ``os.replace`` 落位，因此成品在完成写入前绝不会以最终文件名出现；
+    异常时临时文件必被删除。
+    """
+    dest_path = os.fspath(dest_path)
+    dest_dir = os.path.dirname(dest_path) or "."
+    os.makedirs(dest_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix="staged-", suffix=".part", dir=dest_dir)
+    if registry is not None:
+        registry.add(tmp_path)
+    fp = os.fdopen(fd, "w+b")
+    try:
+        yield fp, tmp_path
+        fp.flush()
+        os.fsync(fp.fileno())
+        fp.close()
+        os.replace(tmp_path, dest_path)
+        if registry is not None:
+            registry.forget(tmp_path)
+    except BaseException:
+        try:
+            fp.close()
+        except OSError:
+            pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        if registry is not None:
+            registry.forget(tmp_path)
+        raise
+
+
+def _move_range_in_place(fh: BinaryIO, src_off: int, length: int, dst_off: int) -> None:
+    """在同一文件内把 ``[src_off, src_off+length)`` 搬到 ``dst_off``。
+
+    逐块“先读后写”，并根据方向选择前向/后向遍历，因此源区间与目标区间
+    重叠也不会破坏尚未读取的字节；内存里只保留一个块。
+    写入前会为目标区间预分配磁盘块，否则“写新块 + 延迟释放旧块”会让文件
+    系统瞬时保留两份数据，磁盘峰值翻倍。
+    """
+    if src_off == dst_off or length == 0:
+        return
+    _ensure_range_allocated(fh, dst_off, length)
+    if dst_off < src_off:
+        pos = 0
+        while pos < length:
+            step = min(BLOCK, length - pos)
+            fh.seek(src_off + pos)
+            buf = fh.read(step)
+            if len(buf) != step:
+                raise WavError("CHUNK_OUT_OF_BOUNDS", "块越界：原地重排时文件意外结束。")
+            fh.seek(dst_off + pos)
+            fh.write(buf)
+            pos += step
+    else:
+        pos = length
+        while pos > 0:
+            step = min(BLOCK, pos)
+            pos -= step
+            fh.seek(src_off + pos)
+            buf = fh.read(step)
+            if len(buf) != step:
+                raise WavError("CHUNK_OUT_OF_BOUNDS", "块越界：原地重排时文件意外结束。")
+            fh.seek(dst_off + pos)
+            fh.write(buf)
+
+
+def compact_wav_in_place(
+    path: str | os.PathLike,
+    info: WavInfo,
+    tmp_dir: str | os.PathLike,
+    registry: Optional[TempRegistry] = None,
+) -> int:
+    """把已解析的原档原地改写为“仅 fmt + data”的规范试听 WAV。
+
+    不复制采样数据：fmt/data 两个原始块通过区间重排在文件内部挪到
+    RIFF 头之后（fmt 在前、data 在后），再把文件截断到新长度。
+    无论原档中 data 是否排在 fmt 之前都成立；唯一额外落盘是 fmt 块
+    （通常 24 字节）的临时转存，远小于采样本体。
+    返回新文件大小。
+    """
+    assert info.fmt is not None and info.data is not None
+    path = os.fspath(path)
+    fmt, data = info.fmt, info.data
+    fmt_off = 12
+    data_off = 12 + fmt.raw_len
+    new_riff_size = 4 + fmt.raw_len + data.raw_len
+    new_size = 12 + fmt.raw_len + data.raw_len
+    file_size = info.file_size
+
+    needs_fmt_spill = fmt.offset != fmt_off  # fmt 不在目标位置：先转存，避免被 data 覆盖
+    spill_path: Optional[str] = None
+    try:
+        if needs_fmt_spill:
+            fd, spill_path = tempfile.mkstemp(
+                prefix="fmt-spill-", suffix=".bin", dir=os.fspath(tmp_dir)
+            )
+            if registry is not None:
+                registry.add(spill_path)
+            with os.fdopen(fd, "wb") as sp:
+                with open(path, "rb") as src:
+                    _copy_range(src, sp, fmt.offset, fmt.raw_len)
+                sp.flush()
+                os.fsync(sp.fileno())
+
+        with open(path, "r+b") as f:
+            # data 目标区若与 fmt 源区重叠，fmt 已安全转存到临时文件；
+            # 此时可放心把 data 原地搬到位，再把 fmt 写入最前面的位置。
+            _move_range_in_place(f, data.offset, data.raw_len, data_off)
+            if needs_fmt_spill:
+                f.seek(fmt_off)
+                with open(spill_path, "rb") as sp:
+                    remaining = fmt.raw_len
+                    while remaining > 0:
+                        buf = sp.read(min(BLOCK, remaining))
+                        if not buf:
+                            raise WavError(
+                                "INTERNAL_ERROR", "fmt 临时转存不完整。"
+                            )
+                        f.write(buf)
+                        remaining -= len(buf)
+            f.seek(0)
+            f.write(RIFF_MAGIC + struct.pack("<I", new_riff_size) + WAVE_MAGIC)
+            f.flush()
+            os.fsync(f.fileno())
+            if new_size != file_size:
+                f.truncate(new_size)
+    finally:
+        if spill_path is not None:
+            try:
+                os.unlink(spill_path)
+            except OSError:
+                pass
+            if registry is not None:
+                registry.forget(spill_path)
+    return new_size
 
 
 # ---------------------------------------------------------------- WAV 解析
@@ -419,10 +640,18 @@ def split_wav(
     src_path: str | os.PathLike,
     original_filename: str,
     jobs_dir: str | os.PathLike,
+    tmp_dir: str | os.PathLike | None = None,
+    registry: TempRegistry | None = None,
+    consume_source: bool = True,
 ) -> dict:
     """拆分原档，在 ``jobs_dir/<job_id>/`` 下生成 preview.wav 与 archive.rarc。
 
-    成功返回可直接序列化给网页的元信息字典；失败抛 :class:`WavError` 并清理目录。
+    落盘峰值：先把上传的原档“就地”改写为试听 WAV（区间重排 + 截断，不复制采样），
+    再把其移入任务目录；因此整个请求不会同时存在两份 128 MiB 采样。
+    上传件若被就地产出试听件，``src_path`` 在返回后即成为成品文件（已被移走）。
+
+    成功返回可直接序列化给网页的元信息字典；失败抛 :class:`WavError`，
+    由 ``registry`` 记录并清理当次新增的全部临时文件。
     """
     info = analyze_wav(src_path)
     if info.fmt is None:
@@ -441,6 +670,7 @@ def split_wav(
     data = info.data
     params = info.fmt_params
     stem = sanitize_stem(original_filename)
+    work_dir = Path(tmp_dir) if tmp_dir is not None else Path(jobs_dir)
 
     job_id = uuid.uuid4().hex
     job_dir = Path(jobs_dir) / job_id
@@ -449,25 +679,14 @@ def split_wav(
     archive_path = job_dir / "archive.rarc"
 
     try:
-        # ---- 试听 WAV：规范 RIFF/WAVE，仅 fmt + data，原始块字节原样复制 ----
-        preview_riff_size = 4 + fmt.raw_len + data.raw_len
-        with open(src_path, "rb") as s, open(preview_path, "wb") as out:
-            out.write(RIFF_MAGIC)
-            out.write(struct.pack("<I", preview_riff_size))
-            out.write(WAVE_MAGIC)
-            s.seek(fmt.offset)
-            _copy_through(s, out, fmt.raw_len)
-            s.seek(data.offset)
-            _copy_through(s, out, data.raw_len)
-
-        # ---- 留档容器：固定头占位 + 顺序记录 ----
+        # ---- 留档容器：固定头占位 + 顺序记录（只含非采样块，体积极小）----
         name_field = original_filename.encode("utf-8")[:MAX_NAME_BYTES].ljust(
             MAX_NAME_BYTES, b"\0"
         )
         record_count = len(info.chunks) + (1 if info.trailing_len else 0)
         body_hash = hashlib.sha256()
 
-        with open(archive_path, "wb") as a:
+        with staged_temp_file(archive_path, work_dir, registry) as (a, _tmp):
             a.write(b"\0" * HEADER_SIZE)  # 头部最后回填
             with open(src_path, "rb") as s:
                 for ch in info.chunks:
@@ -515,6 +734,22 @@ def split_wav(
             a.seek(0)
             a.write(header)
 
+        # ---- 试听 WAV：把上传件就地产物化，再移入任务目录 ----
+        # 该操作不复制采样（只在文件内部重排），因此落盘峰值不增加第二份 128 MiB 采样。
+        if consume_source:
+            # 上传件是一次性临时文件：就地产物化后直接移入任务目录，
+            # 全程只有一份采样落盘。
+            preview_size = compact_wav_in_place(src_path, info, work_dir, registry)
+            os.replace(os.fspath(src_path), preview_path)
+            if registry is not None:
+                registry.forget(src_path)
+        else:
+            # 进程内调用方保留源文件：先原子复制出成品，再就地压缩为 fmt+data。
+            with staged_temp_file(preview_path, work_dir, registry) as (out, _tmp):
+                with open(src_path, "rb") as s:
+                    _copy_through(s, out, info.file_size)
+            preview_size = compact_wav_in_place(preview_path, info, work_dir, registry)
+
         duration = (
             data.size / params["byte_rate"] if params.get("byte_rate") else None
         )
@@ -526,7 +761,7 @@ def split_wav(
             "preview": {
                 "file": "preview.wav",
                 "download_name": f"{stem}-试听.wav",
-                "size": preview_path.stat().st_size,
+                "size": preview_size,
                 "sha256": sha256_file(preview_path),
             },
             "archive": {
@@ -688,15 +923,95 @@ def validate_archive_records(
     return records
 
 
+def _layout_original(
+    body_records: list[ArchiveRecord],
+    fmt_raw_len: int,
+    data_raw_len: int,
+    trailer_len: int,
+    hdr: dict,
+) -> tuple[int, int, list[tuple[ArchiveRecord, int]], int]:
+    """按留档记录顺序推算原档中每个块的目标偏移。
+
+    返回 ``(fmt_offset, data_offset, [(raw_record, offset)...], riff_end)``。
+    记录顺序即原档块顺序，因此可精确恢复各块（含 fmt 与 data 之间的块）。
+    """
+    offset = 12
+    fmt_off: int | None = None
+    data_off: int | None = None
+    placements: list[tuple[ArchiveRecord, int]] = []
+    for rec in body_records:
+        if rec.kind == KIND_FMT_REF:
+            if fmt_off is not None:
+                raise WavError(
+                    "RESTORE_INTEGRITY", "留档记录中 fmt 引用重复；本次不提供下载。"
+                )
+            fmt_off = offset
+            offset += fmt_raw_len
+        elif rec.kind == KIND_DATA_REF:
+            if data_off is not None:
+                raise WavError(
+                    "RESTORE_INTEGRITY", "留档记录中 data 引用重复；本次不提供下载。"
+                )
+            data_off = offset
+            offset += data_raw_len
+        elif rec.kind == KIND_RAW_CHUNK:
+            placements.append((rec, offset))
+            offset += rec.blob_len
+        else:
+            raise WavError(
+                "RESTORE_INTEGRITY", "留档记录类型异常；本次不提供下载。"
+            )
+    if fmt_off is None or data_off is None:
+        raise WavError(
+            "RESTORE_INTEGRITY",
+            "留档记录缺少 fmt 或 data 引用，无法定位采样块；本次不提供下载。",
+        )
+    riff_end = offset
+    expected_riff_size = riff_end - 8
+    if hdr["riff_size"] != expected_riff_size:
+        raise WavError(
+            "RESTORE_INTEGRITY",
+            f"留档头部记录的 RIFF 长度（{hdr['riff_size']} 字节）与按记录重组的"
+            f"结构（{expected_riff_size} 字节）不符；本次不提供下载。",
+        )
+    return fmt_off, data_off, placements, riff_end
+
+
+def _hash_stream(fh: BinaryIO, hasher: "hashlib._Hash") -> None:
+    fh.seek(0)
+    while True:
+        buf = fh.read(BLOCK)
+        if not buf:
+            break
+        hasher.update(buf)
+
+
+def _reflink_clone(src: str, dst: str) -> bool:
+    """尝试用写时复制克隆 src 到已存在的 dst；不支持时返回 False。"""
+    try:
+        import fcntl
+        FICLONE = 0x40049409
+        with open(src, "rb") as s, open(dst, "r+b") as d:
+            fcntl.ioctl(d.fileno(), FICLONE, s.fileno())
+        return True
+    except (OSError, ImportError, ValueError):
+        return False
+
+
 def restore_files(
     preview_path: str | os.PathLike,
     archive_path: str | os.PathLike,
     out_dir: str | os.PathLike,
+    work_dir: str | os.PathLike | None = None,
+    registry: TempRegistry | None = None,
+    consume_preview: bool = False,
 ) -> tuple[str, str, dict]:
-    """用试听 WAV + 留档容器重组原档，输出到 out_dir 下的临时 WAV。
+    """用试听 WAV + 留档容器重组原档（低峰值落盘）。
 
-    成功返回 ``(输出路径, 下载文件名主干, 校验信息)``；调用方负责发送并删除输出文件。
-    任何校验失败都抛 :class:`WavError`，且不会留下成品文件。
+    校验全部通过后，把试听件复制为工作副本并扩展到原档大小，随后只在副本
+    内部做定长缓冲的区间搬移与覆盖写：按留档记录顺序把 fmt/data 与其它块
+    放回原档偏移。全程只存在一份含采样的文件；整档摘要校验通过后才原子
+    替换为成品，失败时由 ``registry`` 统一清理。
     """
     hdr = read_archive_header(archive_path)
     records = validate_archive_records(archive_path, hdr)
@@ -735,60 +1050,146 @@ def restore_files(
             "请传回与该留档同一次拆分下载的试听 WAV；本次没有可下载的还原成品。",
         )
 
+    trailer: ArchiveRecord | None = None
+    body_records = records
+    if records and records[-1].kind == KIND_TRAILER:
+        trailer = records[-1]
+        body_records = records[:-1]
+    t_len = trailer.blob_len if trailer else 0
+
+    fmt = preview.fmt
+    data = preview.data
+    fmt_off, data_off, placements, riff_end = _layout_original(
+        body_records, fmt.raw_len, data.raw_len, t_len, hdr
+    )
+    expected_size = riff_end + t_len
+    original_size = hdr["original_size"]
+    if original_size != expected_size or original_size < preview.file_size:
+        raise WavError(
+            "RESTORE_INTEGRITY",
+            f"留档声明的原档大小（{original_size} 字节）与按记录重组的预期"
+            f"（{expected_size} 字节）不符；本次不提供下载。",
+        )
+
+    work_dir = Path(work_dir or out_dir)
     out_dir = Path(out_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
     out_dir.mkdir(parents=True, exist_ok=True)
-    fd, out_path = tempfile.mkstemp(prefix="restored-", suffix=".wav", dir=out_dir)
+    final_path = out_dir / f"restored-{uuid.uuid4().hex}.wav"
+
+    fd, work_path = tempfile.mkstemp(prefix="restore-", suffix=".wav", dir=work_dir)
     os.close(fd)
+    if registry is not None:
+        registry.add(work_path)
+
+    # 工作副本策略（按优先级，均不额外叠加第二份采样）：
+    # 1. 写时复制克隆（reflink）：扩展/重排只落在副本，上传件保持原样；
+    # 2. 服务端可“消费”上传件：同一文件系统内直接改名，零拷贝零新增
+    #    （上传件是一次性临时文件，进程内调用方默认保持读取隔离）；
+    # 3. 流式复制：跨文件系统/只读输入时的兜底。
+    clone_ok = _reflink_clone(os.fspath(preview_path), work_path)
+    if not clone_ok and consume_preview:
+        try:
+            os.unlink(work_path)
+            os.replace(os.fspath(preview_path), work_path)
+            clone_ok = True
+            if registry is not None:
+                registry.forget(preview_path)
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+            open(work_path, "wb").close()
+    if not clone_ok:
+        shutil.copyfile(os.fspath(preview_path), work_path)
 
     out_hash = hashlib.sha256()
+    fmt_spill: str | None = None
     try:
-        with open(preview_path, "rb") as p, open(archive_path, "rb") as a, open(
-            out_path, "wb"
-        ) as o:
-            riff_header = RIFF_MAGIC + struct.pack("<I", hdr["riff_size"]) + WAVE_MAGIC
-            o.write(riff_header)
-            out_hash.update(riff_header)
+        # fmt 块只通常几十字节：先转存，避免 data 前移时覆盖它。
+        fd2, fmt_spill = tempfile.mkstemp(
+            prefix="fmt-spill-", suffix=".bin", dir=work_dir
+        )
+        os.close(fd2)
+        if registry is not None:
+            registry.add(fmt_spill)
+        with open(work_path, "rb") as p, open(fmt_spill, "wb") as sp:
+            _copy_range(p, sp, fmt.offset, fmt.raw_len)
 
-            for rec in records:
-                if rec.kind == KIND_FMT_REF:
-                    p.seek(preview.fmt.offset)
-                    _copy_through(p, o, preview.fmt.raw_len, out_hash)
-                elif rec.kind == KIND_DATA_REF:
-                    p.seek(preview.data.offset)
-                    _copy_through(p, o, preview.data.raw_len, out_hash)
-                else:
-                    assert rec.blob_offset is not None
-                    a.seek(rec.blob_offset)
-                    _copy_through(a, o, rec.blob_len, out_hash)
+        with open(work_path, "r+b") as f, open(archive_path, "rb") as a:
+            f.truncate(original_size)
+            # 1) data 搬到原档位置（区间搬移，前后向自适应，不复制第二份采样）。
+            _move_range_in_place(f, data.offset, data.raw_len, data_off)
+            # 2) fmt 从临时转存写回原档位置。
+            f.seek(fmt_off)
+            with open(fmt_spill, "rb") as sp:
+                remaining = fmt.raw_len
+                while remaining > 0:
+                    buf = sp.read(min(BLOCK, remaining))
+                    if not buf:
+                        raise WavError("INTERNAL_ERROR", "fmt 临时转存不完整。")
+                    f.write(buf)
+                    remaining -= len(buf)
+            # 3) 其它块按留档记录顺序填回原档偏移（目标区提前分配，避免重复计费）。
+            for rec, off in placements:
+                assert rec.blob_offset is not None
+                _ensure_range_allocated(f, off, rec.blob_len)
+                a.seek(rec.blob_offset)
+                f.seek(off)
+                _copy_through(a, f, rec.blob_len)
+            # 4) RIFF 信封之外的尾部字节。
+            if trailer is not None:
+                assert trailer.blob_offset is not None
+                a.seek(trailer.blob_offset)
+                f.seek(riff_end)
+                _copy_through(a, f, trailer.blob_len)
+            # 5) 写回原档 RIFF 头并精确截断。
+            f.seek(0)
+            f.write(RIFF_MAGIC + struct.pack("<I", hdr["riff_size"]) + WAVE_MAGIC)
+            f.truncate(original_size)
+            f.flush()
+            os.fsync(f.fileno())
+            _hash_stream(f, out_hash)
 
-        actual_size = os.path.getsize(out_path)
-        if (
-            actual_size != hdr["original_size"]
-            or out_hash.digest() != hdr["sha_original"]
-        ):
+        if out_hash.digest() != hdr["sha_original"]:
             raise WavError(
                 "RESTORE_INTEGRITY",
-                "还原结果的大小或整档 SHA-256 与留档中保存的原档摘要不符；"
+                "还原结果的整档 SHA-256 与留档中保存的原档摘要不符；"
                 "为保证逐字节还原，本次不提供下载。两份文件可能不配套或已损坏。",
             )
-    except WavError:
-        try:
-            os.unlink(out_path)
-        except OSError:
-            pass
-        raise
-    except Exception:
-        try:
-            os.unlink(out_path)
-        except OSError:
-            pass
-        raise
 
-    stem = sanitize_stem(hdr.get("original_name") or "recording")
+        os.replace(work_path, final_path)
+        if registry is not None:
+            registry.forget(work_path)
+            registry.add(final_path)
+    except BaseException:
+        for path in (work_path, fmt_spill):
+            if path:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+                if registry is not None:
+                    registry.forget(path)
+        if registry is not None:
+            registry.forget(final_path)
+        raise
+    finally:
+        if fmt_spill:
+            try:
+                os.unlink(fmt_spill)
+            except OSError:
+                pass
+            if registry is not None:
+                registry.forget(fmt_spill)
+
     info = {
-        "size": actual_size,
+        "size": original_size,
         "sha256": out_hash.hexdigest(),
         "record_count": len(records),
         "original_name": hdr.get("original_name", ""),
     }
-    return out_path, stem, info
+    return (
+        os.fspath(final_path),
+        sanitize_stem(hdr.get("original_name") or "recording"),
+        info,
+    )

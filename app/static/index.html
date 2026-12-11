@@ -169,6 +169,31 @@
               <button type="button" class="btn btn-small btn-ghost" id="loadPairBtn">一键载入还原</button>
             </div>
           </div>
+          <div class="sample-card">
+            <div class="sample-head"><span class="sample-tag tag-pair">data 在前</span><strong>field-notes-data-first.wav</strong></div>
+            <p>与完好样例采样相同，但块顺序改为 <code>LIST → data → EQPT → fmt</code>（data 在 fmt 之前）。一键载入拆分后，拆出的试听件仍是 <code>fmt</code> 在前、<code>data</code> 在后，且与配对留档可逐字节合回原档。</p>
+            <div class="sample-actions">
+              <a class="btn btn-small" href="/samples/field-notes-data-first.wav" download>下载原档</a>
+              <button type="button" class="btn btn-small btn-ghost" data-load-sample="/samples/field-notes-data-first.wav" data-target="wavInput" data-switch="split">载入到拆分</button>
+            </div>
+          </div>
+          <div class="sample-card">
+            <div class="sample-head"><span class="sample-tag tag-ok">data 在前演练对</span><strong>.preview.wav + .archive.rarc</strong></div>
+            <p>上述 data 在前样例经本服务拆出的配对成品。载入还原后得到的文件与 <code>field-notes-data-first.wav</code> 逐字节相同，可用于核对“fmt 在前”的试听件约定。</p>
+            <div class="sample-actions">
+              <a class="btn btn-small" href="/samples/field-notes-data-first.preview.wav" download>下载试听件</a>
+              <a class="btn btn-small" href="/samples/field-notes-data-first.archive.rarc" download>下载留档件</a>
+              <button type="button" class="btn btn-small btn-ghost" id="loadPairDataFirstBtn">一键载入还原</button>
+            </div>
+          </div>
+          <div class="sample-card">
+            <div class="sample-head"><span class="sample-tag tag-bad">仅头部摘要失配</span><strong>field-notes-bad-header.archive.rarc</strong></div>
+            <p>记录区与完好留档完全相同，只把 RARC1 头部的“整档 SHA-256”改坏。与完好试听件一起提交会得到 <code>RESTORE_INTEGRITY</code>：页面说明整档摘要与重组结果不符，且当次没有可下载成品。</p>
+            <div class="sample-actions">
+              <a class="btn btn-small" href="/samples/field-notes-bad-header.archive.rarc" download>下载失配留档</a>
+              <button type="button" class="btn btn-small btn-ghost" id="loadBadHeaderBtn">载入失配演练</button>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -183,6 +208,7 @@
             <tr><td>留档被截断、改动或摘要不符</td><td>“留档文件损坏：记录区 SHA-256 校验不通过 …”（<code>ARCHIVE_RECORD_HASH</code> 等）</td><td>无</td></tr>
             <tr><td>换成内容不同的试听件（采样等长）</td><td>“试听件与留档不匹配：data 采样块摘要不一致；长度相同但内容不同”（<code>PREVIEW_DATA_MISMATCH</code>）</td><td>无</td></tr>
             <tr><td>两份文件长度/结构不配套</td><td>明确指出 fmt/data 长度或结构不一致（<code>PREVIEW_DATA_SIZE_MISMATCH</code> 等）</td><td>无</td></tr>
+            <tr><td>RARC1 头部长度或整档摘要与重组结果不符</td><td>“还原结果的大小或整档 SHA-256 与留档中保存的原档摘要不符”（<code>RESTORE_INTEGRITY</code>）</td><td>无</td></tr>
           </tbody>
         </table>
         <p class="tip">所有错误均返回 HTTP 4xx 与 JSON 原因；网页只展示原因，不生成、不提供任何下载成品。</p>

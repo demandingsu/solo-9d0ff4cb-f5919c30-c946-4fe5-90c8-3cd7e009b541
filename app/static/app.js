@@ -329,13 +329,30 @@
   });
 
   $("loadPairBtn").addEventListener("click", async () => {
-    const pairs = [
+    await loadPair([
       ["/samples/field-notes-ok.preview.wav", "previewInput"],
       ["/samples/field-notes-ok.archive.rarc", "archiveInput"],
-    ];
+    ], $("loadPairBtn"), "一键载入还原");
+  });
+
+  $("loadPairDataFirstBtn").addEventListener("click", async () => {
+    await loadPair([
+      ["/samples/field-notes-data-first.preview.wav", "previewInput"],
+      ["/samples/field-notes-data-first.archive.rarc", "archiveInput"],
+    ], $("loadPairDataFirstBtn"), "一键载入还原");
+  });
+
+  $("loadBadHeaderBtn").addEventListener("click", async () => {
+    await loadPair([
+      ["/samples/field-notes-data-first.preview.wav", "previewInput"],
+      ["/samples/field-notes-bad-header.archive.rarc", "archiveInput"],
+    ], $("loadBadHeaderBtn"), "载入失配演练");
+  });
+
+  async function loadPair(pairs, btn, idleText) {
     try {
-      $("loadPairBtn").disabled = true;
-      $("loadPairBtn").textContent = "载入中…";
+      btn.disabled = true;
+      btn.textContent = "载入中…";
       for (const [url, inputId] of pairs) {
         const resp = await fetch(url);
         if (!resp.ok) throw new Error(url + " HTTP " + resp.status);
@@ -352,8 +369,8 @@
     } catch (err) {
       alert("样例对载入失败：" + err.message);
     } finally {
-      $("loadPairBtn").disabled = false;
-      $("loadPairBtn").textContent = "一键载入还原";
+      btn.disabled = false;
+      btn.textContent = idleText;
     }
-  });
+  }
 })();

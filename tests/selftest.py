@@ -14,7 +14,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import shutil
 import signal
 import socket
 import subprocess
@@ -30,6 +29,7 @@ SAMPLES = ROOT / "samples"
 
 RSS_LIMIT_KB = 32 * 1024  # 题目要求：峰值 RSS 较空闲最多增加 32 MiB
 BIG_DATA = 128 * 1024 * 1024  # 128 MiB 采样
+DISK_LIMIT_BYTES = 140 * 1024 * 1024  # 数据/系统临时目录新增落盘峰值上限（单次处理）
 
 
 def log(msg: str) -> None:
@@ -122,6 +122,53 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def allocated_bytes(root: Path) -> int:
+    """目录下已分配磁盘块（st_blocks，含稀疏文件实际占用）。"""
+    total = 0
+    try:
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for name in filenames:
+                try:
+                    st = os.lstat(os.path.join(dirpath, name))
+                    total += st.st_blocks * 512
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total
+
+
+class DiskSampler:
+    """按 st_blocks 采样目录实际占用，峰值为相对请求前的增量。
+
+    只看服务数据目录与系统临时目录；与 du 不同，稀疏文件按实际分配计。
+    """
+
+    def __init__(self, dirs: list[Path], interval: float = 0.01):
+        self.dirs = [d for d in dirs if d.exists()]
+        self.interval = interval
+        self.peak = 0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+
+    def _measure(self) -> int:
+        return sum(allocated_bytes(d) for d in self.dirs)
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            self.peak = max(self.peak, self._measure() - self.base)
+            self._stop.wait(self.interval)
+
+    def __enter__(self) -> "DiskSampler":
+        self.base = self._measure()
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._stop.set()
+        self._thread.join(timeout=2)
+
+
 def build_big_wav(path: Path) -> str:
     """构造含恰好 128 MiB data 载荷、带 LIST 场记块的 16-bit PCM WAV，流式写盘。"""
     sr = 48000
@@ -177,11 +224,15 @@ def main() -> int:
     failures: list[str] = []
     server_proc: subprocess.Popen | None = None
     base = os.environ.get("BASE_URL", "").rstrip("/")
+    if "--no-server" in sys.argv and not base:
+        raise SystemExit(
+            "用法：BASE_URL=http://127.0.0.1:8080 python3 tests/selftest.py --no-server"
+        )
     spawn = "--no-server" not in sys.argv and not base
+    var_dir = WORK / "var"
 
     port = free_port() if spawn else None
     if spawn:
-        var_dir = WORK / "var"
         var_dir.mkdir(exist_ok=True)
         env = os.environ.copy()
         env.update(
@@ -337,6 +388,50 @@ def main() -> int:
         err_body = (WORK / "e-mismatch.json").read_bytes()
         check(not err_body.startswith(b"RIFF"), "错误当次无 WAV 成品", failures)
 
+        # ---------- data 在 fmt 之前的完好样例：拆分与还原 ----------
+        df_wav = SAMPLES / "field-notes-data-first.wav"
+        df_split_json = WORK / "df-split.json"
+        code = curl(df_split_json, "-X", "POST", base + "/api/split",
+                    "-F", f"wav=@{df_wav}")
+        check(code == 200, f"data 在前样例拆分 HTTP 200（实际 {code}）", failures)
+        df_meta = json.loads(df_split_json.read_text(encoding="utf-8"))["job"]
+        df_job = df_meta["job_id"]
+        df_prev = WORK / "df-preview.wav"
+        df_arc = WORK / "df-archive.rarc"
+        curl(df_prev, f"{base}/api/jobs/{df_job}/download/preview")
+        curl(df_arc, f"{base}/api/jobs/{df_job}/download/archive")
+        df_ids = []
+        df_bytes = df_prev.read_bytes()
+        off = 12
+        df_end = 8 + int.from_bytes(df_bytes[4:8], "little")
+        while off < df_end:
+            df_ids.append(df_bytes[off:off + 4])
+            size = int.from_bytes(df_bytes[off + 4:off + 8], "little")
+            off += 8 + size + (size & 1)
+        check(df_ids == [b"fmt ", b"data"],
+              f"data 在前原档拆出的试听件仍为 fmt→data（实际 {df_ids}）", failures)
+        df_restored = WORK / "df-restored.wav"
+        code = curl(df_restored, "-X", "POST", base + "/api/restore",
+                    "-F", f"preview=@{df_prev}", "-F", f"archive=@{df_arc}")
+        check(code == 200 and sha256_file(df_restored) == sha256_file(df_wav),
+              "data 在前样例可逐字节还原", failures)
+        # 与仓库附带配对件一致
+        check(sha256_file(df_prev) == sha256_file(
+                  SAMPLES / "field-notes-data-first.preview.wav"),
+              "data 在前试听件与附带配对件一致", failures)
+        check(sha256_file(df_arc) == sha256_file(
+                  SAMPLES / "field-notes-data-first.archive.rarc"),
+              "data 在前留档与附带配对件一致", failures)
+
+        # ---------- 仅头部整档摘要失配的留档 ----------
+        bad_hdr_arc = SAMPLES / "field-notes-bad-header.archive.rarc"
+        expect_error("头部整档摘要失配", WORK / "e-bad-header.json",
+                     "-X", "POST", base + "/api/restore",
+                     "-F", f"preview=@{prev}", "-F", f"archive=@{bad_hdr_arc}",
+                     code_expected="RESTORE_INTEGRITY")
+        err_body = (WORK / "e-bad-header.json").read_bytes()
+        check(not err_body.startswith(b"RIFF"), "头部摘要失配当次无 WAV 成品", failures)
+
         # ---------- 128 MiB 内存与往返 ----------
         if spawn and server_proc is not None:
             big_wav = WORK / "big-128m.wav"
@@ -345,15 +440,18 @@ def main() -> int:
             check(big_wav.stat().st_size > BIG_DATA, "128 MiB 样例已生成", failures)
 
             big_split_json = WORK / "big-split.json"
-            with RssSampler(server_proc.pid) as samp:
+            disk_dirs = [var_dir]
+            with RssSampler(server_proc.pid) as samp, DiskSampler(disk_dirs) as disk:
                 code = curl(big_split_json, "-X", "POST", base + "/api/split",
                             "-F", f"wav=@{big_wav}", timeout=600)
             split_peak = samp.peak
+            split_disk = disk.peak
             check(code == 200, f"128MiB 拆分 HTTP 200（实际 {code}）", failures)
             big_meta = json.loads(big_split_json.read_text(encoding="utf-8"))["job"]
             big_job = big_meta["job_id"]
             log(f"128MiB 拆分峰值 RSS={split_peak / 1024:.1f} MiB，"
-                f"较空闲 +{(split_peak - idle_kb) / 1024:.1f} MiB")
+                f"较空闲 +{(split_peak - idle_kb) / 1024:.1f} MiB；"
+                f"新增落盘峰值 ≈ {split_disk / (1024 * 1024):.1f} MiB")
 
             big_prev = WORK / "big-preview.wav"
             big_arc = WORK / "big-archive.rarc"
@@ -364,15 +462,17 @@ def main() -> int:
             check(big_arc.stat().st_size < 4096, "128MiB 留档仍只有元数据（<4 KiB）", failures)
 
             big_restored = WORK / "big-restored.wav"
-            with RssSampler(server_proc.pid) as samp:
+            with RssSampler(server_proc.pid) as samp, DiskSampler(disk_dirs) as disk:
                 code = curl(big_restored, "-D", str(WORK / "big-restore.hdr"),
                             "-X", "POST", base + "/api/restore",
                             "-F", f"preview=@{big_prev}",
                             "-F", f"archive=@{big_arc}", timeout=600)
             restore_peak = samp.peak
+            restore_disk = disk.peak
             check(code == 200, f"128MiB 还原 HTTP 200（实际 {code}）", failures)
             log(f"128MiB 还原峰值 RSS={restore_peak / 1024:.1f} MiB，"
-                f"较空闲 +{(restore_peak - idle_kb) / 1024:.1f} MiB")
+                f"较空闲 +{(restore_peak - idle_kb) / 1024:.1f} MiB；"
+                f"新增落盘峰值 ≈ {restore_disk / (1024 * 1024):.1f} MiB")
 
             check(sha256_file(big_restored) == big_sha,
                   "128MiB 还原结果与原档 SHA-256 一致（逐字节）", failures)
@@ -389,6 +489,19 @@ def main() -> int:
             check(delta_restore <= RSS_LIMIT_KB,
                   f"还原 128MiB RSS 增量 ≤ 32 MiB（实测 +{delta_restore / 1024:.1f} MiB）",
                   failures)
+            check(split_disk <= DISK_LIMIT_BYTES,
+                  f"拆分 128MiB 新增落盘峰值 ≤ 140 MiB（实测 {split_disk / (1024 * 1024):.1f} MiB）",
+                  failures)
+            check(restore_disk <= DISK_LIMIT_BYTES,
+                  f"还原 128MiB 新增落盘峰值 ≤ 140 MiB（实测 {restore_disk / (1024 * 1024):.1f} MiB）",
+                  failures)
+
+            # 还原完成后不留临时文件：临时目录里不应再有 restore-*/fmt-spill-*/上传分段。
+            leftovers = [
+                str(p) for p in (var_dir / "tmp").glob("*")
+                if p.is_file()
+            ] if (var_dir / "tmp").is_dir() else []
+            check(not leftovers, f"还原完成后临时目录无残留（实际 {leftovers[:3]}）", failures)
 
             hwm = rss_kb(server_proc.pid)
             if hwm:
